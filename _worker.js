@@ -2858,28 +2858,10 @@ async function handleImageRequest(request, config, ctx) {
     return new Response('Not Found', { status: 404 });
   }
 
-  const cache = caches.default;
-  const cacheKey = new Request(`${url.origin}${url.pathname}`);
   const rangeOpts = request.method === 'GET'
     ? parseRangeHeader(request.headers.get('Range'))
     : null;
   const ifNoneMatch = request.headers.get('If-None-Match');
-
-  if (request.method === 'GET' && !rangeOpts) {
-    const cached = await cache.match(cacheKey);
-    if (cached) {
-      if (etagMatches(ifNoneMatch, cached.headers.get('ETag'))) {
-        return new Response(null, {
-          status: 304,
-          headers: {
-            'ETag': cached.headers.get('ETag'),
-            'Cache-Control': cached.headers.get('Cache-Control') || `public, max-age=${CACHE_CONFIG.IMAGE}, immutable`
-          }
-        });
-      }
-      return cached;
-    }
-  }
 
   const object = request.method === 'HEAD'
     ? await config.r2Bucket.head(r2Key)
@@ -2948,11 +2930,7 @@ async function handleImageRequest(request, config, ctx) {
   }
 
   if (Number.isFinite(object.size)) headers.set('Content-Length', String(object.size));
-  const response = new Response(object.body, { status: 200, headers });
-  // 缓存写入不阻塞响应，失败也不影响图片返回
-  const putPromise = cache.put(cacheKey, response.clone()).catch(() => {});
-  if (ctx && ctx.waitUntil) ctx.waitUntil(putPromise);
-  return response;
+  return new Response(object.body, { status: 200, headers });
 }
 
 async function handleBingImagesRequest(ctx) {
@@ -3059,13 +3037,14 @@ async function handleDeleteImagesRequest(request, config, ctx) {
         if (r2Key) await config.r2Bucket.delete(r2Key);
         await cache.delete(new Request(u)).catch(() => {});
       }
-      // Workers Cache 前置缓存按 Cache-Tag 精准清理
+      // Workers Cache 前置缓存按 Cache-Tag + 路径前缀双保险清理
       if (ctx && ctx.cache && typeof ctx.cache.purge === 'function') {
         const tags = allUrls
           .map(u => extractR2KeyFromPath(new URL(u).pathname))
           .filter(Boolean)
           .map(k => `img-${k}`);
-        if (tags.length) await ctx.cache.purge({ tags }).catch(() => {});
+        const pathPrefixes = allUrls.map(u => new URL(u).pathname);
+        await ctx.cache.purge({ tags, pathPrefixes }).catch(() => {});
       }
       return url;
     }));

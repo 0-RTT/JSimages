@@ -69,7 +69,7 @@
 - 上传增加文件头魔数校验，支持 AVIF / HEIC / HEIF；Header 认证前置，超限请求在解析表单前拒绝
 - 上传写 D1 失败时回滚 R2 对象；删除只处理数据库中存在的链接，分片执行并返回实际删除结果
 - 图片缓存延长到 1 年并支持 ETag 条件请求；缓存写入改走 `waitUntil`，不阻塞响应
-- 性能极致版：启用 Workers Cache 前置缓存（部署时开启 `cache.enabled`，热图命中不执行 Worker），图片带 `Cache-Tag`，删除时主动 purge；域名开启 Tiered Cache、浏览器缓存 TTL 设为尊重源站头
+- 性能极致版：启用 Workers Cache 前置缓存（部署时开启 `cache.enabled`，`cross_version_cache` 保持关闭以免旧版本缓存残留，热图命中不执行 Worker），图片带 `Cache-Tag`，删除时按 tag + 路径前缀主动 purge；不要再叠加 Cache API（按机房存储，删除清不干净）；域名开启 Tiered Cache、浏览器缓存 TTL 设为尊重源站头
 - 上传时前端一次解码生成 320px 缩略图与最大宽 1920 的 WebP 变体（`createImageBitmap` 优先），管理后台用缩略图加载；D1 `media` 表需有 `thumb_url`、`variant_url` 两列（`ALTER TABLE media ADD COLUMN thumb_url TEXT;` 同理 variant_url），老库无列时自动回退
 - 可选预签名直传 R2：配置 `R2_ACCOUNT_ID`、`R2_BUCKET_NAME` 及密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`（R2 API Token，Object Read & Write 且只限本桶），并给桶加 CORS 允许站点域名 PUT；未配置时前端自动回退普通上传。油猴脚本仍走普通上传通道
 - Basic Auth 支持密码含冒号和中文；管理页/删除接口不再带 CORS 头，删除接口增加 Origin 校验
