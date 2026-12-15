@@ -6,6 +6,9 @@ const CONTENT_TYPE_MAP = {
   'webp': 'image/webp',
   'bmp': 'image/bmp',
   'svg': 'image/svg+xml',
+  'avif': 'image/avif',
+  'heic': 'image/heic',
+  'heif': 'image/heif',
   'mp4': 'video/mp4',
   'avi': 'video/x-msvideo',
   'mov': 'video/quicktime',
@@ -13,10 +16,11 @@ const CONTENT_TYPE_MAP = {
 };
 
 const ALLOWED_EXTENSIONS = new Set(Object.keys(CONTENT_TYPE_MAP));
+const ALLOWED_CONTENT_TYPES = new Set(Object.values(CONTENT_TYPE_MAP));
 
 const CACHE_CONFIG = {
   HTML: 3600,
-  IMAGE: 86400,
+  IMAGE: 2592000, // 30 天，key 不可变
   API: 300
 };
 
@@ -41,15 +45,19 @@ function withCors(response) {
 }
 
 function extractConfig(env) {
+  const maxSizeMb = parseFloat(env.MAX_SIZE_MB);
   return {
-    domain: env.DOMAIN,
+    // 容忍误填 https:// 前缀或末尾斜杠，拼 URL 时不会出错
+    domain: String(env.DOMAIN || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, ''),
     database: env.DATABASE,
     username: env.USERNAME,
     password: env.PASSWORD,
     adminPath: env.ADMIN_PATH || 'admin',
-    enableAuth: env.ENABLE_AUTH === 'true',
+    // 默认开启访客验证；只有显式设为 'false' 才关闭（公开上传）
+    enableAuth: env.ENABLE_AUTH !== 'false',
     r2Bucket: env.R2_BUCKET,
-    maxSize: (env.MAX_SIZE_MB ? parseInt(env.MAX_SIZE_MB, 10) : 10) * 1024 * 1024
+    // 非法值回退默认 10MB，避免 NaN 让大小限制失效
+    maxSize: (Number.isFinite(maxSizeMb) && maxSizeMb > 0 ? maxSizeMb : 10) * 1024 * 1024
   };
 }
 
@@ -126,32 +134,100 @@ function escapeHtml(text) {
 }
 
 function authenticate(request, username, password) {
+  if (!username || !password) return false;
   const authHeader = request.headers.get('Authorization');
   if (!authHeader || !authHeader.startsWith('Basic ')) return false;
   try {
-    const credentials = atob(authHeader.slice(6)).split(':');
-    return credentials[0] === username && credentials[1] === password;
+    // 按 UTF-8 解码（中文密码），只在第一个冒号处切分（密码可含冒号）
+    const binary = atob(authHeader.slice(6));
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    const decoded = new TextDecoder().decode(bytes);
+    const colon = decoded.indexOf(':');
+    if (colon < 0) return false;
+    return decoded.slice(0, colon) === username && decoded.slice(colon + 1) === password;
   } catch {
     return false;
   }
 }
 
-export default {
-  async fetch(request, env) {
-    try {
-      // ⭐️ CORS 预检
-      if (request.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
-      }
+// 删除等同源接口的 CSRF 防护：带 Origin 时必须与本站一致
+function isSameOrigin(request) {
+  const origin = request.headers.get('Origin');
+  if (!origin) return true;
+  try {
+    return new URL(origin).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
 
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  return ifNoneMatch.split(',').some(tag => {
+    const t = tag.trim().replace(/^W\//, '');
+    return t === '*' || t === etag;
+  });
+}
+
+// 文件头魔数校验，防止任意文件改扩展名冒充媒体文件
+async function validateFileSignature(file, ext) {
+  const headSize = ext === 'svg' ? 4096 : 32;
+  const bytes = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
+  const ascii = (start, len) => String.fromCharCode(...bytes.slice(start, start + len));
+  const hex = (start, len) => Array.from(bytes.slice(start, start + len), b => b.toString(16).padStart(2, '0')).join('');
+  const isFtyp = () => ascii(4, 4) === 'ftyp';
+  const brand = () => ascii(8, 4);
+  switch (ext) {
+    case 'jpg':
+    case 'jpeg': return hex(0, 3) === 'ffd8ff';
+    case 'png': return hex(0, 8) === '89504e470d0a1a0a';
+    case 'gif': return ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a';
+    case 'webp': return ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP';
+    case 'bmp': return ascii(0, 2) === 'BM';
+    case 'avif': return isFtyp() && ['avif', 'avis'].includes(brand());
+    case 'heic':
+    case 'heif': return isFtyp() && ['heic', 'heix', 'hevc', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'mif2', 'msf1', 'heif'].includes(brand());
+    case 'mp4': return isFtyp() && !['avif', 'avis', 'heic', 'heix', 'hevc', 'mif1', 'mif2', 'qt  '].includes(brand());
+    case 'mov': return isFtyp() && brand() === 'qt  ';
+    case 'avi': return ascii(0, 4) === 'RIFF' && ascii(8, 3) === 'AVI';
+    case 'webm': return hex(0, 4) === '1a45dfa3';
+    case 'svg': {
+      const text = new TextDecoder().decode(bytes).replace(/^\uFEFF/, '').trimStart();
+      return /^(<\?xml|<!--|<!DOCTYPE|<svg[\s>])/i.test(text) && /<svg[\s>]/i.test(text);
+    }
+    default: return false;
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    let allowCors = false;
+    try {
       const urlObj = new URL(request.url);
       const pathname = urlObj.pathname.replace(/\/+$/, '') || '/';
       const config = extractConfig(env);
 
+      // 只有跨域脚本上传、读图和 Bing 接口需要 CORS；
+      // 首页、管理页、删除接口不带跨域头
+      const isImagePath = pathname !== '/' &&
+        pathname !== `/${config.adminPath}` &&
+        pathname !== '/upload' &&
+        pathname !== '/bing-images' &&
+        pathname !== '/delete-images';
+      allowCors = pathname === '/upload' || pathname === '/bing-images' || isImagePath;
+
+      // ⭐️ CORS 预检
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: allowCors ? CORS_HEADERS : {}
+        });
+      }
+
       let response;
       switch (pathname) {
         case '/':
-          response = await handleRootRequest(request, config);
+          response = await handleRootRequest(request, config, ctx);
           break;
         case `/${config.adminPath}`:
           response = await handleAdminRequest(request, config);
@@ -162,18 +238,19 @@ export default {
             : new Response('Method Not Allowed', { status: 405 });
           break;
         case '/bing-images':
-          response = await handleBingImagesRequest();
+          response = await handleBingImagesRequest(ctx);
           break;
         case '/delete-images':
           response = await handleDeleteImagesRequest(request, config);
           break;
         default:
-          response = await handleImageRequest(request, config);
+          response = await handleImageRequest(request, config, ctx);
       }
-      return withCors(response);
+      return allowCors ? withCors(response) : response;
     } catch (err) {
       console.error('Unhandled error:', err && err.stack || err);
-      return withCors(jsonResponse({ error: 'Internal Server Error' }, 500));
+      const response = jsonResponse({ error: 'Internal Server Error' }, 500);
+      return allowCors ? withCors(response) : response;
     }
   }
 };
@@ -181,7 +258,7 @@ export default {
 /* =========================================================
    首页 HTML
    ========================================================= */
-async function handleRootRequest(request, config) {
+async function handleRootRequest(request, config, ctx) {
   if (config.enableAuth && !authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
   }
@@ -862,11 +939,36 @@ body {
   (function () {
     'use strict';
 
+    // 每条记录是一个占位对象，上传完成才填 url，保证多图顺序与选择顺序一致
     var originalImageURLs = [];
     var thumbnailData = [];
+    var nextThumbnailOrder = 0;
     var isCacheVisible = false;
     var enableCompression = true;
-    var uploadCache = JSON.parse(localStorage.getItem('uploadCache') || '[]');
+    var uploadCache = loadUploadCache();
+
+    function loadUploadCache() {
+      try {
+        var parsed = JSON.parse(localStorage.getItem('uploadCache') || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function persistUploadCache() {
+      try {
+        localStorage.setItem('uploadCache', JSON.stringify(uploadCache));
+      } catch (e) {
+        console.warn('本地缓存写入失败:', e);
+      }
+    }
+
+    function getOriginalUrls() {
+      return originalImageURLs
+        .map(function (entry) { return entry && entry.url; })
+        .filter(function (u) { return !!u; });
+    }
 
     document.querySelectorAll('.card').forEach(function (el) {
       el.addEventListener('pointermove', function (e) {
@@ -918,25 +1020,52 @@ body {
       if (images.length === 0) return;
       var bg1 = document.getElementById('bg1');
       var bg2 = document.getElementById('bg2');
-      bg1.style.backgroundImage = 'url(' + images[0] + ')';
-      bg1.style.opacity = 1;
-      bg2.style.opacity = 0;
       var index = 0;
       var currentBg = bg1;
       var nextBg = bg2;
-      setInterval(function () {
+
+      function preload(src) {
+        return new Promise(function (resolve) {
+          var img = new Image();
+          img.onload = function () { resolve(true); };
+          img.onerror = function () { resolve(false); };
+          img.src = src;
+        });
+      }
+
+      // 第一张也等加载完再显示，避免闪空白
+      if (await preload(images[0])) {
+        bg1.style.backgroundImage = 'url(' + images[0] + ')';
+        bg1.style.opacity = 1;
+      }
+      bg2.style.opacity = 0;
+      if (images.length < 2) return;
+
+      var switching = false;
+      setInterval(async function () {
+        if (switching) return;
+        switching = true;
+        try {
         index = (index + 1) % images.length;
-        nextBg.style.backgroundImage = 'url(' + images[index] + ')';
-        nextBg.style.opacity = 0;
+        var target = nextBg;
+        var source = currentBg;
+        // 预加载完成才淡入切换
+        if (!(await preload(images[index]))) { switching = false; return; }
+        target.style.backgroundImage = 'url(' + images[index] + ')';
+        target.style.opacity = 0;
         setTimeout(function () {
-          nextBg.style.opacity = 1;
-          currentBg.style.opacity = 0;
+          target.style.opacity = 1;
+          source.style.opacity = 0;
         }, 50);
         setTimeout(function () {
           var tmp = currentBg;
           currentBg = nextBg;
           nextBg = tmp;
+          switching = false;
         }, 1200);
+        } catch (e) {
+          switching = false;
+        }
       }, 8000);
     }
 
@@ -950,24 +1079,45 @@ body {
       return hash + '-' + file.size + '-' + file.lastModified;
     }
 
-    function getCachedData(hash) {
+    function getCachedData(hash, compression) {
       for (var i = 0; i < uploadCache.length; i++) {
-        if (uploadCache[i].hash === hash) return uploadCache[i];
+        if (uploadCache[i].hash === hash && uploadCache[i].compression === compression) {
+          return uploadCache[i];
+        }
       }
       return null;
     }
 
-    function saveToLocalCache(url, fileName, fileHash) {
-      var timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
-      uploadCache.push({ url: url, fileName: fileName, hash: fileHash, timestamp: timestamp });
+    function removeCachedData(hash, compression) {
+      uploadCache = uploadCache.filter(function (item) {
+        return !(item.hash === hash && item.compression === compression);
+      });
+      persistUploadCache();
+    }
+
+    async function verifyCachedUrl(url) {
       try {
-        localStorage.setItem('uploadCache', JSON.stringify(uploadCache));
+        var res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+        return res.ok;
       } catch (e) {
-        console.warn('本地缓存写入失败:', e);
+        return false;
       }
     }
 
-    function addThumbnail(file, url) {
+    function saveToLocalCache(url, fileName, fileHash, compression) {
+      var timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
+      uploadCache = uploadCache.filter(function (item) {
+        return !(item.hash === fileHash && item.compression === compression);
+      });
+      uploadCache.push({
+        url: url, fileName: fileName, hash: fileHash,
+        compression: compression, timestamp: timestamp
+      });
+      if (uploadCache.length > 200) uploadCache = uploadCache.slice(-200);
+      persistUploadCache();
+    }
+
+    function addThumbnail(file, url, order) {
       var container = document.getElementById('thumbnailContainer');
       var index = thumbnailData.length;
       var previewUrl = URL.createObjectURL(file);
@@ -976,9 +1126,11 @@ body {
       var item = document.createElement('div');
       item.className = 'thumbnail-item';
       item.dataset.index = String(index);
+      if (typeof order === 'number') item.style.order = String(order);
 
       var media;
-      if (file.type.indexOf('image/') === 0) {
+      if (file.type.indexOf('image/') === 0 &&
+          file.type !== 'image/heic' && file.type !== 'image/heif') {
         media = document.createElement('img');
         media.src = previewUrl;
         media.alt = 'thumbnail';
@@ -1015,21 +1167,29 @@ body {
 
       var urlToRemove = item ? item.url : null;
       if (urlToRemove) {
-        originalImageURLs = originalImageURLs.filter(function (u) { return u !== urlToRemove; });
-        if (originalImageURLs.length === 0) {
-          hideButtonsAndTextarea();
-          document.getElementById('fileLink').value = '';
-        } else {
-          updateFileLinkDisplay();
-        }
+        var removed = false;
+        originalImageURLs = originalImageURLs.filter(function (entry) {
+          if (!removed && entry && entry.url === urlToRemove) {
+            removed = true;
+            return false;
+          }
+          return true;
+        });
+        updateFileLinkDisplay();
       }
       var el = document.querySelector('.thumbnail-item[data-index="' + index + '"]');
       if (el) el.remove();
     }
 
     function updateFileLinkDisplay() {
+      var urls = getOriginalUrls();
       var ta = document.getElementById('fileLink');
-      ta.value = originalImageURLs.join('\\n\\n');
+      if (urls.length === 0) {
+        ta.value = '';
+        hideButtonsAndTextarea();
+        return;
+      }
+      ta.value = urls.join('\\n\\n');
       document.getElementById('formatButtons').hidden = false;
       document.getElementById('linkGroup').hidden = false;
       adjustTextareaHeight(ta);
@@ -1094,6 +1254,9 @@ body {
           var ctx = canvas.getContext('2d');
           canvas.width = image.width;
           canvas.height = image.height;
+          // 透明图转 JPEG 前铺白底，避免变黑底
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(image, 0, 0, image.width, image.height);
           canvas.toBlob(function (blob) {
             if (!blob) return reject(new Error('压缩失败'));
@@ -1109,65 +1272,99 @@ body {
       });
     }
 
-    function uploadFile(file, fileHash) {
+    // 整体进度：统计所有并发上传的总字节，全部完成才隐藏
+    var activeUploads = new Map();
+    var nextUploadId = 0;
+
+    function refreshProgress() {
+      var progress = document.getElementById('uploadProgress');
+      var progressText = document.getElementById('progressText');
+      if (activeUploads.size === 0) {
+        progress.classList.remove('show');
+        return;
+      }
+      var loaded = 0;
+      var total = 0;
+      activeUploads.forEach(function (u) {
+        loaded += Math.min(u.loaded, u.total);
+        total += u.total;
+      });
+      var p = total > 0 ? Math.round((loaded / total) * 100) : 0;
+      progress.classList.add('show');
+      progressText.textContent = '上传中... ' + p + '%';
+    }
+
+    function uploadFile(file, fileHash, entry, order, compression) {
       return (async function () {
         var originalFile = file;
+        var uploadId = ++nextUploadId;
         try {
-          if (enableCompression && file.type.indexOf('image/') === 0 && file.type !== 'image/gif') {
-            try { file = await compressImage(file); }
-            catch (e) { console.warn('压缩失败，使用原图:', e); }
+          if (compression && file.type.indexOf('image/') === 0 &&
+              file.type !== 'image/gif' && file.type !== 'image/svg+xml') {
+            try {
+              var compressed = await compressImage(file);
+              // 压缩后反而更大就用原图
+              if (compressed.size < file.size) file = compressed;
+            } catch (e) { console.warn('压缩失败，使用原图:', e); }
           }
 
           var formData = new FormData();
           formData.append('file', file, file.name);
 
-          var progress = document.getElementById('uploadProgress');
-          var progressText = document.getElementById('progressText');
-          progress.classList.add('show');
-          progressText.textContent = '上传中... 0%';
+          activeUploads.set(uploadId, { loaded: 0, total: Math.max(file.size, 1) });
+          refreshProgress();
 
-          var responseData = await new Promise(function (resolve, reject) {
-            var xhr = new XMLHttpRequest();
-            xhr.upload.addEventListener('progress', function (e) {
-              if (e.lengthComputable) {
-                var p = Math.round((e.loaded / e.total) * 100);
-                progressText.textContent = '上传中... ' + p + '%';
-              }
-            });
-            xhr.onload = function () {
-              if (xhr.status >= 200 && xhr.status < 300) {
-                try { resolve(JSON.parse(xhr.responseText)); }
-                catch (err) { reject(new Error('响应解析失败')); }
-              } else {
-                try {
-                  var e = JSON.parse(xhr.responseText);
-                  reject(new Error(e.error || '上传失败'));
-                } catch (err) {
-                  reject(new Error('上传失败: HTTP ' + xhr.status));
+          var responseData;
+          try {
+            responseData = await new Promise(function (resolve, reject) {
+              var xhr = new XMLHttpRequest();
+              xhr.upload.addEventListener('progress', function (e) {
+                if (e.lengthComputable) {
+                  var state = activeUploads.get(uploadId);
+                  if (state) {
+                    state.loaded = e.loaded;
+                    state.total = Math.max(e.total, 1);
+                    refreshProgress();
+                  }
                 }
-              }
-            };
-            xhr.onerror = function () { reject(new Error('网络错误')); };
-            xhr.ontimeout = function () { reject(new Error('上传超时')); };
-            xhr.open('POST', '/upload');
-            xhr.timeout = 120000;
-            xhr.send(formData);
-          });
-
-          progress.classList.remove('show');
-
-          if (responseData.error) {
-            window.showToast('上传失败', 'error');
-          } else {
-            originalImageURLs.push(responseData.data);
-            addThumbnail(originalFile, responseData.data);
-            updateFileLinkDisplay();
-            window.showToast('上传成功', 'success');
-            saveToLocalCache(responseData.data, file.name, fileHash);
+              });
+              xhr.onload = function () {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  try { resolve(JSON.parse(xhr.responseText)); }
+                  catch (err) { reject(new Error('响应解析失败')); }
+                } else {
+                  try {
+                    var e = JSON.parse(xhr.responseText);
+                    reject(new Error(e.error || '上传失败'));
+                  } catch (err) {
+                    reject(new Error('上传失败: HTTP ' + xhr.status));
+                  }
+                }
+              };
+              xhr.onerror = function () { reject(new Error('网络错误')); };
+              xhr.ontimeout = function () { reject(new Error('上传超时')); };
+              xhr.open('POST', '/upload');
+              xhr.timeout = 120000;
+              xhr.send(formData);
+            });
+          } finally {
+            activeUploads.delete(uploadId);
+            refreshProgress();
           }
+
+          if (responseData.error || !responseData.data) {
+            throw new Error(responseData.error || '上传失败');
+          }
+          entry.url = responseData.data;
+          addThumbnail(originalFile, responseData.data, order);
+          updateFileLinkDisplay();
+          window.showToast('上传成功', 'success');
+          saveToLocalCache(responseData.data, file.name, fileHash, compression);
         } catch (error) {
           console.error('处理文件时出现错误:', error);
-          document.getElementById('uploadProgress').classList.remove('show');
+          // 失败的占位移除，其余顺序不变
+          originalImageURLs = originalImageURLs.filter(function (e) { return e !== entry; });
+          updateFileLinkDisplay();
           window.showToast('上传失败', 'error');
         }
       })();
@@ -1175,22 +1372,27 @@ body {
 
     async function handleFiles(files) {
       if (!files || files.length === 0) return;
-      var queue = Array.from(files);
+      var compression = enableCompression;
+      // 先按选择顺序占位，链接和缩略图顺序不被完成顺序打乱
+      var queue = Array.from(files).map(function (file) {
+        var entry = { url: null };
+        originalImageURLs.push(entry);
+        return { file: file, entry: entry, order: nextThumbnailOrder++ };
+      });
       var CONCURRENCY = 4;
 
       async function worker() {
         while (queue.length) {
-          var file = queue.shift();
-          var fileHash = await calculateFileHash(file);
-          var cachedData = getCachedData(fileHash);
-          if (cachedData) {
-            if (originalImageURLs.indexOf(cachedData.url) === -1) {
-              originalImageURLs.push(cachedData.url);
-              updateFileLinkDisplay();
-              window.showToast('命中缓存', 'info');
-            }
+          var task = queue.shift();
+          var fileHash = await calculateFileHash(task.file);
+          var cachedData = getCachedData(fileHash, compression);
+          if (cachedData && await verifyCachedUrl(cachedData.url)) {
+            task.entry.url = cachedData.url;
+            updateFileLinkDisplay();
+            window.showToast('命中缓存', 'info');
           } else {
-            await uploadFile(file, fileHash);
+            if (cachedData) removeCachedData(fileHash, compression);
+            await uploadFile(task.file, fileHash, task.entry, task.order, compression);
           }
         }
       }
@@ -1252,7 +1454,7 @@ body {
     document.querySelectorAll('#formatButtons .btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var format = btn.dataset.format;
-        var urls = originalImageURLs.map(function (u) { return u.trim(); }).filter(function (u) { return u; });
+        var urls = getOriginalUrls().map(function (u) { return u.trim(); }).filter(function (u) { return u; });
         if (urls.length === 0) return;
         var formatted = formatLinks(urls, format);
         document.getElementById('fileLink').value = formatted;
@@ -1291,7 +1493,7 @@ body {
         div.className = 'cache-item';
         div.textContent = item.timestamp + ' - ' + item.fileName;
         div.addEventListener('click', function () {
-          originalImageURLs = [item.url];
+          originalImageURLs = [{ url: item.url }];
           document.getElementById('fileLink').value = item.url;
           document.getElementById('formatButtons').hidden = false;
           document.getElementById('linkGroup').hidden = false;
@@ -1310,7 +1512,13 @@ body {
 </html>
   `, 'text/html;charset=UTF-8', CACHE_CONFIG.HTML);
 
-  await cache.put(cacheKey, response.clone());
+  if (config.enableAuth) {
+    response.headers.set('Cache-Control', `private, max-age=${CACHE_CONFIG.HTML}`);
+    response.headers.delete('CDN-Cache-Control');
+  }
+  // 缓存写入不阻塞响应，失败也不影响页面返回
+  const putPromise = cache.put(cacheKey, response.clone()).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(putPromise);
   return response;
 }
 
@@ -1322,15 +1530,17 @@ async function handleAdminRequest(request, config) {
     return unauthorizedResponse();
   }
   const url = new URL(request.url);
-  const page = parseInt(url.searchParams.get('page') || '1', 10);
+  const rawPage = parseInt(url.searchParams.get('page') || '1', 10);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
   return await generateAdminPage(config.database, page);
 }
 
 async function generateAdminPage(DATABASE, page = 1) {
   const pageSize = 50;
-  const offset = (page - 1) * pageSize;
   const totalCount = await DATABASE.prepare('SELECT COUNT(*) as count FROM media').first();
   const totalPages = Math.ceil(totalCount.count / pageSize);
+  page = Math.min(page, Math.max(1, totalPages));
+  const offset = (page - 1) * pageSize;
   const mediaData = await fetchMediaData(DATABASE, pageSize, offset);
 
   const mediaHtml = mediaData.map(({ url }) => {
@@ -1344,7 +1554,7 @@ async function generateAdminPage(DATABASE, page = 1) {
       : '未知';
     const mediaType = escapeHtml(fileExtension);
     const escapedUrl = escapeHtml(url);
-    const supportedImageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff'];
+    const supportedImageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'tiff'];
     const supportedVideoExtensions = ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'];
     const isImage = supportedImageExtensions.includes(fileExtension);
     const isVideo = supportedVideoExtensions.includes(fileExtension);
@@ -2005,11 +2215,15 @@ async function generateAdminPage(DATABASE, page = 1) {
           return;
         }
 
+        var result = await response.json().catch(function () { return {}; });
+        var deletedUrls = new Set(result.deletedUrls || Array.from(selectedKeys));
+        var deletedCount = typeof result.deleted === 'number' ? result.deleted : deletedUrls.size;
+
         var containers = document.querySelectorAll('.media-container');
         var containersToRemove = [];
         containers.forEach(function (container) {
           var key = container.getAttribute('data-key');
-          if (selectedKeys.has(key)) {
+          if (deletedUrls.has(key)) {
             containersToRemove.push(container);
             container.style.transition = 'opacity 0.3s ease, transform 0.3s ease';
             container.style.opacity = '0';
@@ -2017,7 +2231,11 @@ async function generateAdminPage(DATABASE, page = 1) {
           }
         });
 
-        window.showToast('删除成功', 'success');
+        if (result.failedUrls && result.failedUrls.length > 0) {
+          window.showToast('部分删除失败', 'warning');
+        } else {
+          window.showToast('删除成功', 'success');
+        }
 
         setTimeout(function () {
           containersToRemove.forEach(function (c) { c.remove(); });
@@ -2026,7 +2244,7 @@ async function generateAdminPage(DATABASE, page = 1) {
           if (totalPill) {
             var m = totalPill.textContent.match(/\\d+/);
             var currentTotal = m ? parseInt(m[0], 10) : 0;
-            var newTotal = Math.max(0, currentTotal - keysToDelete.length);
+            var newTotal = Math.max(0, currentTotal - deletedCount);
             totalPill.textContent = '媒体文件 ' + newTotal + ' 个';
           }
 
@@ -2034,7 +2252,7 @@ async function generateAdminPage(DATABASE, page = 1) {
           if (pageInfo) {
             var pm = pageInfo.textContent.match(/共 (\\d+) 个/);
             if (pm) {
-              var newPageTotal = Math.max(0, parseInt(pm[1], 10) - keysToDelete.length);
+              var newPageTotal = Math.max(0, parseInt(pm[1], 10) - deletedCount);
               pageInfo.textContent = pageInfo.textContent.replace(/共 \\d+ 个/, '共 ' + newPageTotal + ' 个');
             }
           }
@@ -2176,12 +2394,25 @@ async function generateAdminPage(DATABASE, page = 1) {
   </body>
   </html>
   `;
-  return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer'
+    }
+  });
 }
 
 async function fetchMediaData(DATABASE, limit = null, offset = 0) {
   let query = 'SELECT url FROM media ORDER BY url DESC';
-  if (limit !== null) query += ` LIMIT ${limit} OFFSET ${offset}`;
+  if (limit !== null) {
+    query += ' LIMIT ? OFFSET ?';
+    const result = await DATABASE.prepare(query).bind(limit, offset).all();
+    return result.results.map(row => ({ url: row.url }));
+  }
   const result = await DATABASE.prepare(query).all();
   return result.results.map(row => ({ url: row.url }));
 }
@@ -2190,7 +2421,20 @@ async function fetchMediaData(DATABASE, limit = null, offset = 0) {
    上传接口 —— ⭐️ 支持两种认证方式：Header 或 Form
    ========================================================= */
 async function handleUploadRequest(request, config) {
-  // ⭐️ 1) 先读 formData
+  if (!config.domain || !config.database || !config.r2Bucket) {
+    console.error('上传失败：DOMAIN / DATABASE / R2_BUCKET 未配置完整');
+    return jsonResponse({ error: '服务未配置完整' }, 500);
+  }
+
+  // ⭐️ 1) Header 认证可前置，未通过再等表单里的 _u / _p（Via 通道）
+  const headerOK = config.enableAuth && authenticate(request, config.username, config.password);
+
+  // ⭐️ 2) 解析表单前先用 Content-Length 粗筛，明显超限直接拒绝
+  const contentLength = parseInt(request.headers.get('Content-Length') || '', 10);
+  if (Number.isFinite(contentLength) && contentLength > config.maxSize + 1024 * 1024) {
+    return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
+  }
+
   let formData;
   try {
     formData = await request.formData();
@@ -2198,90 +2442,145 @@ async function handleUploadRequest(request, config) {
     return jsonResponse({ error: '无效的上传请求' }, 400);
   }
 
-  // ⭐️ 2) 认证：请求头 或 form 字段（_u / _p），任一通过即放行
-  if (config.enableAuth) {
-    const headerOK = authenticate(request, config.username, config.password);
+  if (config.enableAuth && !headerOK) {
     const formOK =
       formData.get('_u') === config.username &&
       formData.get('_p') === config.password;
-    if (!headerOK && !formOK) {
+    if (!formOK) {
       return unauthorizedResponse();
     }
   }
 
+  const file = formData.get('file');
+  if (!file || typeof file === 'string') {
+    return jsonResponse({ error: '缺少文件' }, 400);
+  }
+  if (file.size === 0) {
+    return jsonResponse({ error: '文件为空' }, 400);
+  }
+  if (file.size > config.maxSize) {
+    return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
+  }
+
+  const originalName = file.name || '';
+  const dotIndex = originalName.lastIndexOf('.');
+  const ext = dotIndex > 0 ? originalName.slice(dotIndex + 1).toLowerCase() : '';
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    return jsonResponse({ error: '不支持的文件类型: ' + (ext || '未知') }, 415);
+  }
+  if (!(await validateFileSignature(file, ext))) {
+    return jsonResponse({ error: '文件内容与扩展名不匹配' }, 415);
+  }
+
+  const r2Key = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const imageURL = `https://${config.domain}/${r2Key}.${ext}`;
+
   try {
-    const file = formData.get('file');
-    if (!file || typeof file === 'string') throw new Error('缺少文件');
-
-    if (file.size > config.maxSize) {
-      return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
-    }
-
-    const originalName = file.name || '';
-    const dotIndex = originalName.lastIndexOf('.');
-    const ext = dotIndex > 0 ? originalName.slice(dotIndex + 1).toLowerCase() : '';
-    if (!ALLOWED_EXTENSIONS.has(ext)) {
-      return jsonResponse({ error: '不支持的文件类型: ' + (ext || '未知') }, 415);
-    }
-
-    const r2Key = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-
     await config.r2Bucket.put(r2Key, file.stream(), {
       httpMetadata: { contentType: getContentType(ext) }
     });
+  } catch (error) {
+    console.error('R2 上传错误:', error);
+    return jsonResponse({ error: '上传失败' }, 500);
+  }
 
-    const imageURL = `https://${config.domain}/${r2Key}.${ext}`;
+  try {
     await config.database
       .prepare('INSERT INTO media (url) VALUES (?) ON CONFLICT(url) DO NOTHING')
       .bind(imageURL)
       .run();
-
-    return jsonResponse({ data: imageURL });
   } catch (error) {
-    console.error('R2 上传错误:', error);
-    return jsonResponse({ error: error.message }, 500);
+    // 数据库写入失败则回滚 R2 对象，不留孤儿文件
+    console.error('D1 写入错误，回滚 R2 对象:', error);
+    try {
+      await config.r2Bucket.delete(r2Key);
+    } catch (rollbackError) {
+      console.error('R2 回滚删除失败:', r2Key, rollbackError);
+    }
+    return jsonResponse({ error: '上传失败' }, 500);
   }
+
+  return jsonResponse({ data: imageURL });
 }
 
-async function handleImageRequest(request, config) {
+async function handleImageRequest(request, config, ctx) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: { 'Allow': 'GET, HEAD' }
+    });
+  }
+
   const url = new URL(request.url);
   const r2Key = extractR2KeyFromPath(url.pathname);
-  if (!r2Key) {
+  const ext = getFileExtension(url.pathname);
+  if (!r2Key || !ALLOWED_EXTENSIONS.has(ext)) {
     return new Response('Not Found', { status: 404 });
   }
-  const ext = getFileExtension(url.pathname);
 
   const cache = caches.default;
   const cacheKey = new Request(`${url.origin}${url.pathname}`);
+  const rangeOpts = request.method === 'GET'
+    ? parseRangeHeader(request.headers.get('Range'))
+    : null;
+  const ifNoneMatch = request.headers.get('If-None-Match');
 
-  const rangeHeader = request.headers.get('Range');
-  const rangeOpts = parseRangeHeader(rangeHeader);
-
-  if (!rangeOpts) {
+  if (request.method === 'GET' && !rangeOpts) {
     const cached = await cache.match(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      if (etagMatches(ifNoneMatch, cached.headers.get('ETag'))) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            'ETag': cached.headers.get('ETag'),
+            'Cache-Control': cached.headers.get('Cache-Control') || `public, max-age=${CACHE_CONFIG.IMAGE}, immutable`
+          }
+        });
+      }
+      return cached;
+    }
   }
 
-  const object = rangeOpts
-    ? await config.r2Bucket.get(r2Key, { range: rangeOpts })
-    : await config.r2Bucket.get(r2Key);
+  const object = request.method === 'HEAD'
+    ? await config.r2Bucket.head(r2Key)
+    : rangeOpts
+      ? await config.r2Bucket.get(r2Key, { range: rangeOpts })
+      : await config.r2Bucket.get(r2Key);
 
   if (!object) {
     return new Response('资源不存在', { status: 404 });
   }
 
+  // 类型以 R2 元数据为准（上传时写入），URL 后缀只作老文件兜底
+  const storedType = object.httpMetadata && object.httpMetadata.contentType;
+  const contentType = ALLOWED_CONTENT_TYPES.has(storedType) ? storedType : getContentType(ext);
+  const etag = object.httpEtag || null;
+
   const headers = new Headers();
-  headers.set('Content-Type', getContentType(ext));
+  headers.set('Content-Type', contentType);
   headers.set('Accept-Ranges', 'bytes');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}, immutable`);
   headers.set('CDN-Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}`);
+  if (etag) headers.set('ETag', etag);
 
-  if (ext === 'svg') {
+  if (contentType === 'image/svg+xml') {
     headers.set('Content-Disposition', 'attachment');
     headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
   } else {
     headers.set('Content-Disposition', 'inline');
+  }
+
+  if (!rangeOpts && etagMatches(ifNoneMatch, etag)) {
+    if (object.body && typeof object.body.cancel === 'function') {
+      object.body.cancel().catch(() => {});
+    }
+    return new Response(null, { status: 304, headers });
+  }
+
+  if (request.method === 'HEAD') {
+    if (Number.isFinite(object.size)) headers.set('Content-Length', String(object.size));
+    return new Response(null, { status: 200, headers });
   }
 
   if (rangeOpts) {
@@ -2296,7 +2595,7 @@ async function handleImageRequest(request, config) {
       offset = rangeOpts.offset;
       length = object.size - offset;
     }
-    if (offset >= object.size) {
+    if (offset >= object.size || length <= 0) {
       return new Response('Range Not Satisfiable', {
         status: 416,
         headers: { 'Content-Range': `bytes */${object.size}` }
@@ -2307,12 +2606,15 @@ async function handleImageRequest(request, config) {
     return new Response(object.body, { status: 206, headers });
   }
 
-  const responseToCache = new Response(object.body, { status: 200, headers });
-  await cache.put(cacheKey, responseToCache.clone());
-  return responseToCache;
+  if (Number.isFinite(object.size)) headers.set('Content-Length', String(object.size));
+  const response = new Response(object.body, { status: 200, headers });
+  // 缓存写入不阻塞响应，失败也不影响图片返回
+  const putPromise = cache.put(cacheKey, response.clone()).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(putPromise);
+  return response;
 }
 
-async function handleBingImagesRequest() {
+async function handleBingImagesRequest(ctx) {
   const cache = caches.default;
   const cacheKey = new Request('https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=5');
   const cachedResponse = await cache.match(cacheKey);
@@ -2322,14 +2624,20 @@ async function handleBingImagesRequest() {
   if (!res.ok) {
     return new Response('请求 Bing API 失败', { status: res.status });
   }
-  const bingData = await res.json();
-  const images = bingData.images.map(image => ({ url: `https://cn.bing.com${image.url}` }));
+  const bingData = await res.json().catch(() => null);
+  if (!bingData || !Array.isArray(bingData.images)) {
+    return new Response('请求 Bing API 失败', { status: 502 });
+  }
+  const images = bingData.images
+    .filter(image => image && image.url)
+    .map(image => ({ url: `https://cn.bing.com${image.url}` }));
   const response = createCachedResponse(
     JSON.stringify({ status: true, message: '操作成功', data: images }),
     'application/json',
     CACHE_CONFIG.API
   );
-  await cache.put(cacheKey, response.clone());
+  const putPromise = cache.put(cacheKey, response.clone()).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(putPromise);
   return response;
 }
 
@@ -2340,44 +2648,93 @@ async function handleDeleteImagesRequest(request, config) {
   if (request.method !== 'POST') {
     return new Response('Method Not Allowed', { status: 405 });
   }
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ error: 'Forbidden' }, 403);
+  }
+
+  let keysToDelete;
+  try {
+    keysToDelete = await request.json();
+  } catch (e) {
+    return jsonResponse({ error: '无效的删除请求' }, 400);
+  }
+  if (!Array.isArray(keysToDelete) || keysToDelete.length === 0) {
+    return jsonResponse({ message: '没有要删除的项' }, 400);
+  }
+  // 去重并设上限；分片执行避开 D1 单查询绑定参数上限
+  keysToDelete = [...new Set(keysToDelete)];
+  if (keysToDelete.length > 1000) {
+    return jsonResponse({ error: '单次删除数量过多' }, 400);
+  }
+
+  const expectedPrefix = `https://${config.domain}/`;
+  const invalid = keysToDelete.find(u => typeof u !== 'string' || !u.startsWith(expectedPrefix));
+  if (invalid) {
+    return jsonResponse({ error: '非法的 URL: ' + invalid }, 400);
+  }
+
+  const CHUNK = 50;
+  const chunks = [];
+  for (let i = 0; i < keysToDelete.length; i += CHUNK) {
+    chunks.push(keysToDelete.slice(i, i + CHUNK));
+  }
 
   try {
-    const keysToDelete = await request.json();
-    if (!Array.isArray(keysToDelete) || keysToDelete.length === 0) {
-      return jsonResponse({ message: '没有要删除的项' }, 400);
+    // 只删除数据库里实际存在的链接，不在库里的不碰 R2
+    const existing = new Set();
+    for (const chunk of chunks) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const result = await config.database
+        .prepare(`SELECT url FROM media WHERE url IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const row of result.results) existing.add(row.url);
     }
 
-    const expectedPrefix = `https://${config.domain}/`;
-    const invalid = keysToDelete.find(u => typeof u !== 'string' || !u.startsWith(expectedPrefix));
-    if (invalid) {
-      return jsonResponse({ error: '非法的 URL: ' + invalid }, 400);
+    if (existing.size === 0) {
+      return jsonResponse({ message: '未找到要删除的项', deleted: 0, deletedUrls: [], failedUrls: [] }, 404);
     }
 
-    const placeholders = keysToDelete.map(() => '?').join(',');
+    // 先删 R2（失败的保留数据库记录，可重试），缓存清理失败不算失败
     const cache = caches.default;
+    const r2Results = await Promise.allSettled([...existing].map(async (url) => {
+      const r2Key = extractR2KeyFromPath(new URL(url).pathname);
+      if (r2Key) await config.r2Bucket.delete(r2Key);
+      await cache.delete(new Request(url)).catch(() => {});
+      return url;
+    }));
+    const r2Deleted = [];
+    const failedUrls = [];
+    r2Results.forEach((result, i) => {
+      if (result.status === 'fulfilled') r2Deleted.push(result.value);
+      else failedUrls.push([...existing][i]);
+    });
 
-    const [dbResult] = await Promise.all([
-      config.database
-        .prepare(`DELETE FROM media WHERE url IN (${placeholders})`)
-        .bind(...keysToDelete)
-        .run(),
-      Promise.all(keysToDelete.map(async (url) => {
-        const pathname = new URL(url).pathname;
-        const r2Key = extractR2KeyFromPath(pathname);
-
-        await cache.delete(new Request(url));
-
-        if (r2Key) await config.r2Bucket.delete(r2Key);
-      }))
-    ]);
-
-    if (dbResult.changes === 0) {
-      return jsonResponse({ message: '未找到要删除的项' }, 404);
+    // 再删数据库记录
+    const deletedUrls = [];
+    for (let i = 0; i < r2Deleted.length; i += CHUNK) {
+      const chunk = r2Deleted.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      try {
+        await config.database
+          .prepare(`DELETE FROM media WHERE url IN (${placeholders})`)
+          .bind(...chunk)
+          .run();
+        deletedUrls.push(...chunk);
+      } catch (error) {
+        console.error('D1 删除失败（R2 已删，重试可清理记录）:', error);
+        failedUrls.push(...chunk);
+      }
     }
 
-    return jsonResponse({ message: '删除成功' });
+    return jsonResponse({
+      message: failedUrls.length > 0 ? '部分删除失败' : '删除成功',
+      deleted: deletedUrls.length,
+      deletedUrls,
+      failedUrls
+    });
   } catch (error) {
     console.error('删除失败:', error);
-    return jsonResponse({ error: '删除失败', details: error.message }, 500);
+    return jsonResponse({ error: '删除失败' }, 500);
   }
 }
