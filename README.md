@@ -2,10 +2,6 @@
 
 基于 Cloudflare R2 储存的图床 / 视频床 / 文件床服务
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/0-RTT/JSimages)
-
-> 点上面的按钮即可一键部署到你自己的 Cloudflare 账号：R2 桶和 D1 数据库会自动创建并绑定，数据库表会自动建好，你只需要在部署页面填域名、用户名和密码。详细说明见下方「部署」。
-
 ## 功能特点
 
 ### 核心功能
@@ -140,34 +136,7 @@
 
 ## 部署
 
-### 方式一：一键部署（推荐）
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/0-RTT/JSimages)
-
-1. 点按钮，登录 Cloudflare，按页面提示授权 GitHub（它会把本仓库克隆一份到你的账号，之后更新代码推到你自己的仓库即可自动部署）。
-2. 在部署页面填写变量，页面上每项都有中文说明。**必填的只有三项**：
-   - `DOMAIN`：你的访问域名，不要带 `https://` 和末尾斜杠。用 workers.dev 子域名就填 `<worker名>.<你的子域名>.workers.dev`（子域名在 Cloudflare 控制台 Workers 概览页能看到）；打算绑自定义域名就直接填自定义域名。
-   - `USERNAME` / `PASSWORD`：管理员账号密码，密码务必改掉默认值。
-   - 其余（`ADMIN_PATH`、`ENABLE_AUTH`、`MAX_SIZE_MB`）都有合理默认值，可以先不动。
-3. 点部署。R2 桶、D1 数据库会自动创建绑定，`media` 表会自动建好（`migrations/` + `package.json` 的 deploy 脚本），Workers Cache 前置缓存也已在 `wrangler.toml` 里开启。
-4. 部署完成后访问 `https://你的域名/`，用刚才填的账号密码登录即可上传；后台在 `https://你的域名/<ADMIN_PATH>`（默认 `/admin`）。
-
-> ⚠️ 如果部署时 `DOMAIN` 填的和最终访问域名不一致，生成的图片链接会指向错误域名。之后绑了自定义域名，记得去 Worker 设置里把 `DOMAIN` 改成自定义域名并重新部署一次；已经生成的旧链接不会自动更新。
-
-### 方式二：手动部署（Wrangler）
-
-```bash
-git clone https://github.com/0-RTT/JSimages.git
-cd JSimages
-# 先改 wrangler.toml 里的 DOMAIN / USERNAME / ADMIN_PATH
-npx wrangler login
-npx wrangler secret put PASSWORD   # 设置管理员密码
-npm run deploy                     # 自动建表 + 部署（R2/D1 不存在时自动创建）
-```
-
-### 方式三：手动部署（控制台）
-
-不想用命令行的话，在 Cloudflare 控制台新建 Worker，把 `_worker.js` 全文粘贴进去，然后：
+在 Cloudflare 控制台新建 Worker，把 `_worker.js` 全文粘贴进去部署，然后：
 
 1. **绑定**（Worker 设置 → 绑定，变量名必须恰好一致，代码写死）：
    - R2 存储桶，变量名 `R2_BUCKET`
@@ -175,7 +144,7 @@ npm run deploy                     # 自动建表 + 部署（R2/D1 不存在时�
 2. **环境变量**：按下表添加，`PASSWORD` 建议用「密钥」类型。
 3. **建表**：在 D1 控制台执行下方 SQL。
 4. **开启前置缓存**（可选但推荐）：Worker 设置里开启 Cache（Workers Cache），`cross_version_cache` 保持关闭。
-5. 绑定自定义域名后，把 `DOMAIN` 改成该域名。
+5. 绑定自定义域名后，把 `DOMAIN` 改成该域名（生成的图片链接以 `DOMAIN` 为准，改完旧链接不会自动更新）。
 
 ### 环境变量一览
 
