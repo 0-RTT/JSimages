@@ -20,7 +20,7 @@ const ALLOWED_CONTENT_TYPES = new Set(Object.values(CONTENT_TYPE_MAP));
 
 const CACHE_CONFIG = {
   HTML: 3600,
-  IMAGE: 2592000, // 30 天，key 不可变
+  IMAGE: 31536000, // 1 年，key 不可变，删除时主动 purge
   API: 300
 };
 
@@ -56,6 +56,10 @@ function extractConfig(env) {
     // 默认开启访客验证；只有显式设为 'false' 才关闭（公开上传）
     enableAuth: env.ENABLE_AUTH !== 'false',
     r2Bucket: env.R2_BUCKET,
+    r2AccountId: env.R2_ACCOUNT_ID,
+    r2BucketName: env.R2_BUCKET_NAME,
+    r2AccessKeyId: env.R2_ACCESS_KEY_ID,
+    r2SecretAccessKey: env.R2_SECRET_ACCESS_KEY,
     // 非法值回退默认 10MB，避免 NaN 让大小限制失效
     maxSize: (Number.isFinite(maxSizeMb) && maxSizeMb > 0 ? maxSizeMb : 10) * 1024 * 1024
   };
@@ -173,6 +177,10 @@ function etagMatches(ifNoneMatch, etag) {
 async function validateFileSignature(file, ext) {
   const headSize = ext === 'svg' ? 4096 : 32;
   const bytes = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
+  return validateSignatureBytes(bytes, ext);
+}
+
+function validateSignatureBytes(bytes, ext) {
   const ascii = (start, len) => String.fromCharCode(...bytes.slice(start, start + len));
   const hex = (start, len) => Array.from(bytes.slice(start, start + len), b => b.toString(16).padStart(2, '0')).join('');
   const isFtyp = () => ascii(4, 4) === 'ftyp';
@@ -212,9 +220,12 @@ export default {
       const isImagePath = pathname !== '/' &&
         pathname !== `/${config.adminPath}` &&
         pathname !== '/upload' &&
+        pathname !== '/upload-url' &&
+        pathname !== '/upload-complete' &&
         pathname !== '/bing-images' &&
         pathname !== '/delete-images';
-      allowCors = pathname === '/upload' || pathname === '/bing-images' || isImagePath;
+      allowCors = pathname === '/upload' || pathname === '/upload-url' ||
+        pathname === '/upload-complete' || pathname === '/bing-images' || isImagePath;
 
       // ⭐️ CORS 预检
       if (request.method === 'OPTIONS') {
@@ -240,8 +251,18 @@ export default {
         case '/bing-images':
           response = await handleBingImagesRequest(ctx);
           break;
+        case '/upload-url':
+          response = request.method === 'POST'
+            ? await handleUploadUrlRequest(request, config)
+            : new Response('Method Not Allowed', { status: 405 });
+          break;
+        case '/upload-complete':
+          response = request.method === 'POST'
+            ? await handleUploadCompleteRequest(request, config)
+            : new Response('Method Not Allowed', { status: 405 });
+          break;
         case '/delete-images':
-          response = await handleDeleteImagesRequest(request, config);
+          response = await handleDeleteImagesRequest(request, config, ctx);
           break;
         default:
           response = await handleImageRequest(request, config, ctx);
@@ -1111,7 +1132,7 @@ body {
       });
       uploadCache.push({
         url: url, fileName: fileName, hash: fileHash,
-        compression: compression, timestamp: timestamp
+        compression: compression, timestamp: timestamp, ts: Date.now()
       });
       if (uploadCache.length > 200) uploadCache = uploadCache.slice(-200);
       persistUploadCache();
@@ -1245,31 +1266,79 @@ body {
       }
     }
 
-    function compressImage(file, quality) {
-      quality = quality === undefined ? 0.75 : quality;
+    // 解码图片：优先 createImageBitmap（省内存），不支持时回退 Image + objectURL
+    async function decodeImage(file) {
+      if (window.createImageBitmap) {
+        try {
+          return await createImageBitmap(file, { imageOrientation: 'from-image' });
+        } catch (e) {
+          try { return await createImageBitmap(file); } catch (e2) { /* 回退 */ }
+        }
+      }
       return new Promise(function (resolve, reject) {
         var image = new Image();
-        image.onload = function () {
-          var canvas = document.createElement('canvas');
-          var ctx = canvas.getContext('2d');
-          canvas.width = image.width;
-          canvas.height = image.height;
-          // 透明图转 JPEG 前铺白底，避免变黑底
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(image, 0, 0, image.width, image.height);
-          canvas.toBlob(function (blob) {
-            if (!blob) return reject(new Error('压缩失败'));
-            var baseName = file.name.replace(/\\.[^.]+$/, '') || 'image';
-            resolve(new File([blob], baseName + '.jpg', { type: 'image/jpeg' }));
-          }, 'image/jpeg', quality);
-        };
-        image.onerror = function () { reject(new Error('图片解码失败')); };
-        var reader = new FileReader();
-        reader.onload = function (e) { image.src = e.target.result; };
-        reader.onerror = function () { reject(new Error('文件读取失败')); };
-        reader.readAsDataURL(file);
+        var url = URL.createObjectURL(file);
+        image.onload = function () { URL.revokeObjectURL(url); resolve(image); };
+        image.onerror = function () { URL.revokeObjectURL(url); reject(new Error('图片解码失败')); };
+        image.src = url;
       });
+    }
+
+    function renderToBlob(source, maxDim, type, quality) {
+      var w = source.width;
+      var h = source.height;
+      var scale = Math.min(1, maxDim / Math.max(w, h));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      var ctx = canvas.getContext('2d');
+      if (type === 'image/jpeg') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      return new Promise(function (resolve) {
+        canvas.toBlob(function (blob) { resolve(blob); }, type, quality);
+      });
+    }
+
+    // 一次解码生成主图（可选压缩）+ 缩略图 + WebP 变体
+    async function prepareImages(file, compression) {
+      var result = { main: file, thumb: null, variant: null };
+      var isImage = file.type.indexOf('image/') === 0;
+      if (!isImage || file.type === 'image/svg+xml') return result;
+      var source;
+      try {
+        source = await decodeImage(file);
+      } catch (e) {
+        console.warn('图片解码失败，使用原图:', e);
+        return result;
+      }
+      try {
+        var baseName = file.name.replace(/\\.[^.]+$/, '') || 'image';
+        if (compression && file.type !== 'image/gif') {
+          var compressed = await renderToBlob(source, Infinity, 'image/jpeg', 0.75);
+          if (compressed && compressed.size < file.size) {
+            result.main = new File([compressed], baseName + '.jpg', { type: 'image/jpeg' });
+          }
+        }
+        var thumbBlob = await renderToBlob(source, 320, 'image/jpeg', 0.7);
+        if (thumbBlob) {
+          result.thumb = new File([thumbBlob], baseName + '_thumb.jpg', { type: 'image/jpeg' });
+        }
+        if (Math.max(source.width, source.height) > 1920 || result.main.size > 500 * 1024) {
+          var variantBlob = await renderToBlob(source, 1920, 'image/webp', 0.8);
+          if (variantBlob && variantBlob.type === 'image/webp' &&
+              variantBlob.size < result.main.size) {
+            result.variant = new File([variantBlob], baseName + '_webp.webp', { type: 'image/webp' });
+          }
+        }
+      } catch (e) {
+        console.warn('生成缩略图/变体失败:', e);
+      } finally {
+        if (source && typeof source.close === 'function') source.close();
+      }
+      return result;
     }
 
     // 整体进度：统计所有并发上传的总字节，全部完成才隐藏
@@ -1294,75 +1363,137 @@ body {
       progressText.textContent = '上传中... ' + p + '%';
     }
 
+    function xhrSend(method, url, body, contentType, uploadId) {
+      return new Promise(function (resolve, reject) {
+        var xhr = new XMLHttpRequest();
+        xhr.upload.addEventListener('progress', function (e) {
+          if (e.lengthComputable && uploadId) {
+            var state = activeUploads.get(uploadId);
+            if (state) {
+              state.loaded = Math.min(e.loaded, state.total);
+              refreshProgress();
+            }
+          }
+        });
+        xhr.onload = function () {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try { resolve(xhr.responseText ? JSON.parse(xhr.responseText) : {}); }
+            catch (err) { resolve({}); }
+          } else {
+            var msg = '上传失败: HTTP ' + xhr.status;
+            try {
+              var e = JSON.parse(xhr.responseText);
+              if (e.error) msg = e.error;
+            } catch (err) { /* 保持默认 */ }
+            var error = new Error(msg);
+            error.status = xhr.status;
+            reject(error);
+          }
+        };
+        xhr.onerror = function () { reject(new Error('网络错误')); };
+        xhr.ontimeout = function () { reject(new Error('上传超时')); };
+        xhr.open(method, url);
+        if (contentType) xhr.setRequestHeader('Content-Type', contentType);
+        xhr.timeout = 120000;
+        xhr.send(body);
+      });
+    }
+
+    // 预签名直传 R2：文件不经 Worker；未配置（501）时返回 null 回退普通上传
+    async function directUpload(prepared) {
+      var main = prepared.main;
+      var signRes = await fetch('/upload-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: main.name,
+          size: main.size,
+          thumbSize: prepared.thumb ? prepared.thumb.size : 0,
+          variantSize: prepared.variant ? prepared.variant.size : 0
+        })
+      });
+      if (signRes.status === 501) return null;
+      if (!signRes.ok) throw new Error('获取直传地址失败: HTTP ' + signRes.status);
+      var sign = await signRes.json();
+
+      var total = main.size +
+        (prepared.thumb ? prepared.thumb.size : 0) +
+        (prepared.variant ? prepared.variant.size : 0);
+      var uploadId = ++nextUploadId;
+      activeUploads.set(uploadId, { loaded: 0, total: Math.max(total, 1) });
+      refreshProgress();
+      try {
+        var putMain = xhrSend('PUT', sign.uploadUrl, main, sign.contentType || main.type, uploadId);
+        var putThumb = (prepared.thumb && sign.thumbUploadUrl)
+          ? xhrSend('PUT', sign.thumbUploadUrl, prepared.thumb, 'image/jpeg', null)
+          : Promise.resolve();
+        var putVariant = (prepared.variant && sign.variantUploadUrl)
+          ? xhrSend('PUT', sign.variantUploadUrl, prepared.variant, 'image/webp', null)
+          : Promise.resolve();
+        await Promise.all([putMain, putThumb, putVariant]);
+      } finally {
+        activeUploads.delete(uploadId);
+        refreshProgress();
+      }
+
+      var completeRes = await fetch('/upload-complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: sign.key, ext: sign.ext,
+          thumbKey: sign.thumbKey || null,
+          variantKey: sign.variantKey || null
+        })
+      });
+      if (!completeRes.ok) {
+        var data = await completeRes.json().catch(function () { return {}; });
+        throw new Error(data.error || '上传校验失败');
+      }
+      return completeRes.json();
+    }
+
+    async function multipartUpload(prepared) {
+      var formData = new FormData();
+      formData.append('file', prepared.main, prepared.main.name);
+      if (prepared.thumb) formData.append('thumb', prepared.thumb, prepared.thumb.name);
+      if (prepared.variant) formData.append('variant', prepared.variant, prepared.variant.name);
+      var total = prepared.main.size +
+        (prepared.thumb ? prepared.thumb.size : 0) +
+        (prepared.variant ? prepared.variant.size : 0);
+      var uploadId = ++nextUploadId;
+      activeUploads.set(uploadId, { loaded: 0, total: Math.max(total, 1) });
+      refreshProgress();
+      try {
+        return await xhrSend('POST', '/upload', formData, null, uploadId);
+      } finally {
+        activeUploads.delete(uploadId);
+        refreshProgress();
+      }
+    }
+
     function uploadFile(file, fileHash, entry, order, compression) {
       return (async function () {
-        var originalFile = file;
-        var uploadId = ++nextUploadId;
         try {
-          if (compression && file.type.indexOf('image/') === 0 &&
-              file.type !== 'image/gif' && file.type !== 'image/svg+xml') {
-            try {
-              var compressed = await compressImage(file);
-              // 压缩后反而更大就用原图
-              if (compressed.size < file.size) file = compressed;
-            } catch (e) { console.warn('压缩失败，使用原图:', e); }
-          }
-
-          var formData = new FormData();
-          formData.append('file', file, file.name);
-
-          activeUploads.set(uploadId, { loaded: 0, total: Math.max(file.size, 1) });
-          refreshProgress();
-
-          var responseData;
+          var prepared = await prepareImages(file, compression);
+          var responseData = null;
           try {
-            responseData = await new Promise(function (resolve, reject) {
-              var xhr = new XMLHttpRequest();
-              xhr.upload.addEventListener('progress', function (e) {
-                if (e.lengthComputable) {
-                  var state = activeUploads.get(uploadId);
-                  if (state) {
-                    state.loaded = e.loaded;
-                    state.total = Math.max(e.total, 1);
-                    refreshProgress();
-                  }
-                }
-              });
-              xhr.onload = function () {
-                if (xhr.status >= 200 && xhr.status < 300) {
-                  try { resolve(JSON.parse(xhr.responseText)); }
-                  catch (err) { reject(new Error('响应解析失败')); }
-                } else {
-                  try {
-                    var e = JSON.parse(xhr.responseText);
-                    reject(new Error(e.error || '上传失败'));
-                  } catch (err) {
-                    reject(new Error('上传失败: HTTP ' + xhr.status));
-                  }
-                }
-              };
-              xhr.onerror = function () { reject(new Error('网络错误')); };
-              xhr.ontimeout = function () { reject(new Error('上传超时')); };
-              xhr.open('POST', '/upload');
-              xhr.timeout = 120000;
-              xhr.send(formData);
-            });
-          } finally {
-            activeUploads.delete(uploadId);
-            refreshProgress();
+            responseData = await directUpload(prepared);
+          } catch (e) {
+            console.warn('直传失败，回退普通上传:', e);
+            responseData = null;
           }
+          if (!responseData) responseData = await multipartUpload(prepared);
 
           if (responseData.error || !responseData.data) {
             throw new Error(responseData.error || '上传失败');
           }
           entry.url = responseData.data;
-          addThumbnail(originalFile, responseData.data, order);
+          addThumbnail(file, responseData.data, order);
           updateFileLinkDisplay();
           window.showToast('上传成功', 'success');
-          saveToLocalCache(responseData.data, file.name, fileHash, compression);
+          saveToLocalCache(responseData.data, prepared.main.name, fileHash, compression);
         } catch (error) {
           console.error('处理文件时出现错误:', error);
-          // 失败的占位移除，其余顺序不变
           originalImageURLs = originalImageURLs.filter(function (e) { return e !== entry; });
           updateFileLinkDisplay();
           window.showToast('上传失败', 'error');
@@ -1386,7 +1517,9 @@ body {
           var task = queue.shift();
           var fileHash = await calculateFileHash(task.file);
           var cachedData = getCachedData(fileHash, compression);
-          if (cachedData && await verifyCachedUrl(cachedData.url)) {
+          var cacheFresh = cachedData && cachedData.ts &&
+            (Date.now() - cachedData.ts < 7 * 24 * 3600 * 1000);
+          if (cachedData && (cacheFresh || await verifyCachedUrl(cachedData.url))) {
             task.entry.url = cachedData.url;
             updateFileLinkDisplay();
             window.showToast('命中缓存', 'info');
@@ -1537,13 +1670,19 @@ async function handleAdminRequest(request, config) {
 
 async function generateAdminPage(DATABASE, page = 1) {
   const pageSize = 50;
-  const totalCount = await DATABASE.prepare('SELECT COUNT(*) as count FROM media').first();
+  // 总数与列表并行查，页码越界才补查最后一页
+  const [totalCount, firstFetch] = await Promise.all([
+    DATABASE.prepare('SELECT COUNT(*) as count FROM media').first(),
+    fetchMediaData(DATABASE, pageSize, (page - 1) * pageSize)
+  ]);
   const totalPages = Math.ceil(totalCount.count / pageSize);
-  page = Math.min(page, Math.max(1, totalPages));
-  const offset = (page - 1) * pageSize;
-  const mediaData = await fetchMediaData(DATABASE, pageSize, offset);
+  let mediaData = firstFetch;
+  if (page > Math.max(1, totalPages)) {
+    page = Math.max(1, totalPages);
+    mediaData = await fetchMediaData(DATABASE, pageSize, (page - 1) * pageSize);
+  }
 
-  const mediaHtml = mediaData.map(({ url }) => {
+  const mediaHtml = mediaData.map(({ url, thumb_url }) => {
     const fileExtension = getFileExtension(url);
     const fileName = url.split('/').pop();
     const dotIdx = fileName.lastIndexOf('.');
@@ -1554,6 +1693,7 @@ async function generateAdminPage(DATABASE, page = 1) {
       : '未知';
     const mediaType = escapeHtml(fileExtension);
     const escapedUrl = escapeHtml(url);
+    const escapedThumbUrl = escapeHtml(thumb_url || url);
     const supportedImageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'tiff'];
     const supportedVideoExtensions = ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'];
     const isImage = supportedImageExtensions.includes(fileExtension);
@@ -1571,7 +1711,7 @@ async function generateAdminPage(DATABASE, page = 1) {
           您的浏览器不支持视频标签。
         </video>
       ` : `
-        ${isImage ? `<img class="gallery-image lazy" data-src="${escapedUrl}" alt="Image">` : icon}
+        ${isImage ? `<img class="gallery-image lazy" data-src="${escapedThumbUrl}" alt="Image">` : icon}
       `}
       <div class="upload-time">上传时间: ${escapeHtml(timeText)}</div>
     </div>
@@ -2407,14 +2547,39 @@ async function generateAdminPage(DATABASE, page = 1) {
 }
 
 async function fetchMediaData(DATABASE, limit = null, offset = 0) {
-  let query = 'SELECT url FROM media ORDER BY url DESC';
-  if (limit !== null) {
-    query += ' LIMIT ? OFFSET ?';
-    const result = await DATABASE.prepare(query).bind(limit, offset).all();
-    return result.results.map(row => ({ url: row.url }));
+  const runQuery = async (columns) => {
+    let query = `SELECT ${columns} FROM media ORDER BY url DESC`;
+    if (limit !== null) {
+      query += ' LIMIT ? OFFSET ?';
+      return DATABASE.prepare(query).bind(limit, offset).all();
+    }
+    return DATABASE.prepare(query).all();
+  };
+  try {
+    const result = await runQuery('url, thumb_url, variant_url');
+    return result.results.map(row => ({
+      url: row.url, thumb_url: row.thumb_url, variant_url: row.variant_url
+    }));
+  } catch (e) {
+    // 老库还没有 thumb_url / variant_url 列时回退
+    const result = await runQuery('url');
+    return result.results.map(row => ({ url: row.url, thumb_url: null, variant_url: null }));
   }
-  const result = await DATABASE.prepare(query).all();
-  return result.results.map(row => ({ url: row.url }));
+}
+
+async function insertMediaRecord(config, url, thumbURL, variantURL) {
+  try {
+    await config.database
+      .prepare('INSERT INTO media (url, thumb_url, variant_url) VALUES (?, ?, ?) ON CONFLICT(url) DO NOTHING')
+      .bind(url, thumbURL, variantURL)
+      .run();
+  } catch (e) {
+    // 老库还没有 thumb_url / variant_url 列时回退单列
+    await config.database
+      .prepare('INSERT INTO media (url) VALUES (?) ON CONFLICT(url) DO NOTHING')
+      .bind(url)
+      .run();
+  }
 }
 
 /* =========================================================
@@ -2431,7 +2596,7 @@ async function handleUploadRequest(request, config) {
 
   // ⭐️ 2) 解析表单前先用 Content-Length 粗筛，明显超限直接拒绝
   const contentLength = parseInt(request.headers.get('Content-Length') || '', 10);
-  if (Number.isFinite(contentLength) && contentLength > config.maxSize + 1024 * 1024) {
+  if (Number.isFinite(contentLength) && contentLength > config.maxSize * 2 + 2 * 1024 * 1024) {
     return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
   }
 
@@ -2474,33 +2639,208 @@ async function handleUploadRequest(request, config) {
 
   const r2Key = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const imageURL = `https://${config.domain}/${r2Key}.${ext}`;
+  const storedKeys = [r2Key];
+  let thumbURL = null;
+  let variantURL = null;
 
   try {
     await config.r2Bucket.put(r2Key, file.stream(), {
       httpMetadata: { contentType: getContentType(ext) }
     });
+
+    // 可选的缩略图 / WebP 变体：校验不过就丢弃，不影响主文件
+    const derivatives = [
+      { field: 'thumb', suffix: '_thumb', ext: 'jpg', maxBytes: 2 * 1024 * 1024 },
+      { field: 'variant', suffix: '_webp', ext: 'webp', maxBytes: config.maxSize }
+    ];
+    for (const d of derivatives) {
+      const dFile = formData.get(d.field);
+      if (!dFile || typeof dFile === 'string') continue;
+      if (dFile.size === 0 || dFile.size > d.maxBytes) continue;
+      if (!(await validateFileSignature(dFile, d.ext))) continue;
+      const dKey = `${r2Key}${d.suffix}`;
+      await config.r2Bucket.put(dKey, dFile.stream(), {
+        httpMetadata: { contentType: getContentType(d.ext) }
+      });
+      storedKeys.push(dKey);
+      if (d.field === 'thumb') thumbURL = `https://${config.domain}/${dKey}.${d.ext}`;
+      else variantURL = `https://${config.domain}/${dKey}.${d.ext}`;
+    }
   } catch (error) {
     console.error('R2 上传错误:', error);
+    await Promise.allSettled(storedKeys.map(k => config.r2Bucket.delete(k)));
     return jsonResponse({ error: '上传失败' }, 500);
   }
 
   try {
-    await config.database
-      .prepare('INSERT INTO media (url) VALUES (?) ON CONFLICT(url) DO NOTHING')
-      .bind(imageURL)
-      .run();
+    await insertMediaRecord(config, imageURL, thumbURL, variantURL);
   } catch (error) {
-    // 数据库写入失败则回滚 R2 对象，不留孤儿文件
+    // 数据库写入失败则回滚全部 R2 对象，不留孤儿文件
     console.error('D1 写入错误，回滚 R2 对象:', error);
-    try {
-      await config.r2Bucket.delete(r2Key);
-    } catch (rollbackError) {
-      console.error('R2 回滚删除失败:', r2Key, rollbackError);
-    }
+    await Promise.allSettled(storedKeys.map(k => config.r2Bucket.delete(k)));
     return jsonResponse({ error: '上传失败' }, 500);
   }
 
-  return jsonResponse({ data: imageURL });
+  return jsonResponse({ data: imageURL, thumb: thumbURL, variant: variantURL });
+}
+
+/* =========================================================
+   预签名直传 R2（可选通道，未配置 S3 凭证时返回 501，前端回退普通上传）
+   ========================================================= */
+function directUploadConfigured(config) {
+  return !!(config.r2AccountId && config.r2BucketName &&
+    config.r2AccessKeyId && config.r2SecretAccessKey);
+}
+
+function checkJsonAuth(request, config, body) {
+  if (!config.enableAuth) return true;
+  if (authenticate(request, config.username, config.password)) return true;
+  return body && body._u === config.username && body._p === config.password;
+}
+
+async function hmacSha256(key, message) {
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign(
+    'HMAC', cryptoKey, new TextEncoder().encode(message)));
+}
+
+async function sha256Hex(message) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(message));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function presignR2Put(config, key, contentType, contentLength, expiresSeconds) {
+  const host = `${config.r2AccountId}.r2.cloudflarestorage.com`;
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = `${dateStamp}/auto/s3/aws4_request`;
+  const params = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${config.r2AccessKeyId}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expiresSeconds),
+    'X-Amz-SignedHeaders': 'content-length;content-type;host'
+  };
+  const canonicalQuery = Object.keys(params).sort()
+    .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`).join('&');
+  const canonicalRequest = [
+    'PUT',
+    `/${config.r2BucketName}/${key}`,
+    canonicalQuery,
+    `content-length:${contentLength}\ncontent-type:${contentType}\nhost:${host}\n`,
+    'content-length;content-type;host',
+    'UNSIGNED-PAYLOAD'
+  ].join('\n');
+  const stringToSign = [
+    'AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)
+  ].join('\n');
+  let signingKey = await hmacSha256(
+    new TextEncoder().encode('AWS4' + config.r2SecretAccessKey), dateStamp);
+  signingKey = await hmacSha256(signingKey, 'auto');
+  signingKey = await hmacSha256(signingKey, 's3');
+  signingKey = await hmacSha256(signingKey, 'aws4_request');
+  const signature = [...await hmacSha256(signingKey, stringToSign)]
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+  return `https://${host}/${config.r2BucketName}/${key}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+async function handleUploadUrlRequest(request, config) {
+  if (!directUploadConfigured(config)) {
+    return jsonResponse({ error: '直传未配置' }, 501);
+  }
+  let body;
+  try { body = await request.json(); } catch (e) {
+    return jsonResponse({ error: '无效的请求' }, 400);
+  }
+  if (!checkJsonAuth(request, config, body)) return unauthorizedResponse();
+
+  const name = String(body.name || '');
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  const size = Number(body.size);
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    return jsonResponse({ error: '不支持的文件类型: ' + (ext || '未知') }, 415);
+  }
+  if (!Number.isFinite(size) || size <= 0 || size > config.maxSize) {
+    return jsonResponse({ error: '文件大小不合法' }, 413);
+  }
+
+  const r2Key = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const result = {
+    key: r2Key,
+    ext,
+    contentType: getContentType(ext),
+    uploadUrl: await presignR2Put(config, r2Key, getContentType(ext), size, 600)
+  };
+  const thumbSize = Number(body.thumbSize);
+  if (Number.isFinite(thumbSize) && thumbSize > 0 && thumbSize <= 2 * 1024 * 1024) {
+    result.thumbKey = `${r2Key}_thumb`;
+    result.thumbUploadUrl = await presignR2Put(
+      config, result.thumbKey, 'image/jpeg', thumbSize, 600);
+  }
+  const variantSize = Number(body.variantSize);
+  if (Number.isFinite(variantSize) && variantSize > 0 && variantSize <= config.maxSize) {
+    result.variantKey = `${r2Key}_webp`;
+    result.variantUploadUrl = await presignR2Put(
+      config, result.variantKey, 'image/webp', variantSize, 600);
+  }
+  return jsonResponse(result);
+}
+
+async function handleUploadCompleteRequest(request, config) {
+  if (!directUploadConfigured(config)) {
+    return jsonResponse({ error: '直传未配置' }, 501);
+  }
+  let body;
+  try { body = await request.json(); } catch (e) {
+    return jsonResponse({ error: '无效的请求' }, 400);
+  }
+  if (!checkJsonAuth(request, config, body)) return unauthorizedResponse();
+
+  const key = String(body.key || '');
+  const ext = String(body.ext || '').toLowerCase();
+  if (!/^\d+-[0-9a-f]{8}$/.test(key) || !ALLOWED_EXTENSIONS.has(ext)) {
+    return jsonResponse({ error: '参数不合法' }, 400);
+  }
+  const thumbKey = body.thumbKey === `${key}_thumb` ? body.thumbKey : null;
+  const variantKey = body.variantKey === `${key}_webp` ? body.variantKey : null;
+  const allKeys = [key, thumbKey, variantKey].filter(Boolean);
+
+  const cleanup = () => Promise.allSettled(allKeys.map(k => config.r2Bucket.delete(k)));
+
+  // 校验主文件确实已直传、大小合规、文件头与扩展名匹配
+  const head = await config.r2Bucket.head(key);
+  if (!head || head.size === 0 || head.size > config.maxSize) {
+    await cleanup();
+    return jsonResponse({ error: '上传校验失败' }, 400);
+  }
+  const headObject = await config.r2Bucket.get(key, { range: { offset: 0, length: 4096 } });
+  const headBytes = new Uint8Array(await new Response(headObject.body).arrayBuffer());
+  if (!validateSignatureBytes(headBytes, ext)) {
+    await cleanup();
+    return jsonResponse({ error: '文件内容与扩展名不匹配' }, 415);
+  }
+
+  const imageURL = `https://${config.domain}/${key}.${ext}`;
+  let thumbURL = null;
+  let variantURL = null;
+  if (thumbKey && await config.r2Bucket.head(thumbKey)) {
+    thumbURL = `https://${config.domain}/${thumbKey}.jpg`;
+  }
+  if (variantKey && await config.r2Bucket.head(variantKey)) {
+    variantURL = `https://${config.domain}/${variantKey}.webp`;
+  }
+
+  try {
+    await insertMediaRecord(config, imageURL, thumbURL, variantURL);
+  } catch (error) {
+    console.error('D1 写入错误，回滚 R2 对象:', error);
+    await cleanup();
+    return jsonResponse({ error: '上传失败' }, 500);
+  }
+  return jsonResponse({ data: imageURL, thumb: thumbURL, variant: variantURL });
 }
 
 async function handleImageRequest(request, config, ctx) {
@@ -2563,6 +2903,7 @@ async function handleImageRequest(request, config, ctx) {
   headers.set('Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}, immutable`);
   headers.set('CDN-Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}`);
   if (etag) headers.set('ETag', etag);
+  headers.set('Cache-Tag', `img-${r2Key}`);
 
   if (contentType === 'image/svg+xml') {
     headers.set('Content-Disposition', 'attachment');
@@ -2630,7 +2971,10 @@ async function handleBingImagesRequest(ctx) {
   }
   const images = bingData.images
     .filter(image => image && image.url)
-    .map(image => ({ url: `https://cn.bing.com${image.url}` }));
+    .map(image => ({
+      // 背景图用 1366x768 变体，少下载几百 KB，视觉无差
+      url: `https://cn.bing.com${image.url}`.replace('_1920x1080', '_1366x768')
+    }));
   const response = createCachedResponse(
     JSON.stringify({ status: true, message: '操作成功', data: images }),
     'application/json',
@@ -2641,7 +2985,7 @@ async function handleBingImagesRequest(ctx) {
   return response;
 }
 
-async function handleDeleteImagesRequest(request, config) {
+async function handleDeleteImagesRequest(request, config, ctx) {
   if (!authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
   }
@@ -2681,33 +3025,55 @@ async function handleDeleteImagesRequest(request, config) {
 
   try {
     // 只删除数据库里实际存在的链接，不在库里的不碰 R2
-    const existing = new Set();
+    const existing = new Map();
     for (const chunk of chunks) {
       const placeholders = chunk.map(() => '?').join(',');
-      const result = await config.database
-        .prepare(`SELECT url FROM media WHERE url IN (${placeholders})`)
-        .bind(...chunk)
-        .all();
-      for (const row of result.results) existing.add(row.url);
+      let result;
+      try {
+        result = await config.database
+          .prepare(`SELECT url, thumb_url, variant_url FROM media WHERE url IN (${placeholders})`)
+          .bind(...chunk)
+          .all();
+      } catch (e) {
+        result = await config.database
+          .prepare(`SELECT url FROM media WHERE url IN (${placeholders})`)
+          .bind(...chunk)
+          .all();
+      }
+      for (const row of result.results) {
+        existing.set(row.url, [row.url, row.thumb_url, row.variant_url].filter(Boolean));
+      }
     }
 
     if (existing.size === 0) {
       return jsonResponse({ message: '未找到要删除的项', deleted: 0, deletedUrls: [], failedUrls: [] }, 404);
     }
 
-    // 先删 R2（失败的保留数据库记录，可重试），缓存清理失败不算失败
+    // 先删 R2（主图+缩略图+变体，失败的保留数据库记录，可重试），缓存清理失败不算失败
     const cache = caches.default;
-    const r2Results = await Promise.allSettled([...existing].map(async (url) => {
-      const r2Key = extractR2KeyFromPath(new URL(url).pathname);
-      if (r2Key) await config.r2Bucket.delete(r2Key);
-      await cache.delete(new Request(url)).catch(() => {});
+    const existingUrls = [...existing.keys()];
+    const r2Results = await Promise.allSettled(existingUrls.map(async (url) => {
+      const allUrls = existing.get(url);
+      for (const u of allUrls) {
+        const r2Key = extractR2KeyFromPath(new URL(u).pathname);
+        if (r2Key) await config.r2Bucket.delete(r2Key);
+        await cache.delete(new Request(u)).catch(() => {});
+      }
+      // Workers Cache 前置缓存按 Cache-Tag 精准清理
+      if (ctx && ctx.cache && typeof ctx.cache.purge === 'function') {
+        const tags = allUrls
+          .map(u => extractR2KeyFromPath(new URL(u).pathname))
+          .filter(Boolean)
+          .map(k => `img-${k}`);
+        if (tags.length) await ctx.cache.purge({ tags }).catch(() => {});
+      }
       return url;
     }));
     const r2Deleted = [];
     const failedUrls = [];
     r2Results.forEach((result, i) => {
       if (result.status === 'fulfilled') r2Deleted.push(result.value);
-      else failedUrls.push([...existing][i]);
+      else failedUrls.push(existingUrls[i]);
     });
 
     // 再删数据库记录
